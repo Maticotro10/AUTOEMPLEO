@@ -1,0 +1,255 @@
+# ============================================
+# ENAHO 2020–2024 | Sumarias (Variables Calculadas) -> sum_long (FAST)
+# - Wide _20.._24 → Long por año
+# - NUMPANH global (sin sufijo): se arrastra a todos los años
+# - Claves anuales: CONGLOME_YY, VIVIENDA_YY, HOGAR_YY (preferidos)
+# - Si existen globales CONGLOME/VIVIENDA, se renombran *_BASE y sirven de fallback
+# - Filtro por llaves válidas dentro de cada año (evita ret=1)
+# - Dedup hogar–año, pesos unificados y retenciones
+# ============================================
+
+library(data.table)
+library(stringr)
+library(arrow)
+
+setDTthreads(percent = 100)
+options(scipen = 999)
+
+# -------- 0) Cargar -----------------------------------------------------
+ruta_sum <- "C:/Users/matia/Desktop/bases de datos/Sumarias/Sumarias ( Variables Calculadas ) (2020-2024).csv"
+sum <- fread(ruta_sum, encoding = "Latin-1", header = TRUE, showProgress = TRUE)
+setDT(sum)
+
+# -------- 1) Normalización de nombres + poda duplicados -----------------
+oldn <- names(sum)
+newn <- oldn |>
+  enc2utf8() |>
+  (\(x) gsub("Ã‘","Ñ",x,fixed=TRUE))() |>
+  (\(x) gsub("Ã±","Ñ",x,fixed=TRUE))() |>
+  (\(x) chartr("ñÑ","ÑÑ",x))() |>
+  toupper()
+setnames(sum, old = oldn, new = newn)
+
+if (any(duplicated(names(sum)))) {
+  n_dups <- sum(duplicated(names(sum)))
+  sum <- sum[, .SD, .SDcols = which(!duplicated(names(sum)))]
+  cat(sprintf("\n[Parche] Se eliminaron %d columnas duplicadas de nombre.\n", n_dups))
+}
+
+# Renombrar globales a *_BASE (si existen) para no chocar con _YY
+if ("CONGLOME" %in% names(sum)) setnames(sum, "CONGLOME", "CONGLOME_BASE")
+if ("VIVIENDA" %in% names(sum)) setnames(sum, "VIVIENDA", "VIVIENDA_BASE")
+# NUMPANH es global, se usa tal cual
+
+# -------- 2) Construir long por año y apilar ----------------------------
+years  <- 20:24
+chunks <- vector("list", length(years))
+
+for (i in seq_along(years)) {
+  yy <- sprintf("%02d", years[i])
+  pattern <- paste0("_", yy, "$")
+  
+  # Todas las columnas con sufijo de ese año (incluye HOGAR_YY)
+  cols_yy <- grep(pattern, names(sum), value = TRUE)
+  if (length(cols_yy) == 0L) next
+  
+  # Arrastramos globales que pueden ayudar a completar: *_BASE y NUMPANH
+  base_keep <- intersect(c("CONGLOME_BASE","VIVIENDA_BASE","NUMPANH"), names(sum))
+  
+  dt <- sum[, c(cols_yy, base_keep), with = FALSE]
+  
+  # quitar sufijo _YY → nombres base (HOGAR_20 → HOGAR, etc.)
+  base_names <- sub(pattern, "", names(dt))
+  setnames(dt, names(dt), base_names)
+  
+  # a minúsculas
+  setnames(dt, names(dt), tolower(names(dt)))
+  
+  # año
+  dt[, anio := as.integer(paste0("20", yy))]
+  
+  # preferir anuales; si NA/ausentes, completar con *_base cuando existan
+  if ("conglome_base" %in% names(dt)) {
+    if (!"conglome" %in% names(dt)) dt[, conglome := conglome_base]
+    dt[is.na(conglome), conglome := conglome_base]
+  }
+  if ("vivienda_base" %in% names(dt)) {
+    if (!"vivienda" %in% names(dt)) dt[, vivienda := vivienda_base]
+    dt[is.na(vivienda), vivienda := vivienda_base]
+  }
+  # HOGAR solo existe anual (HOGAR_YY → hogar); no hay hogar_base
+  
+  # arrastrar NUMPANH global (sin sufijo)
+  if (!"numpanh" %in% names(dt) && "NUMPANH" %in% names(sum)) {
+    dt[, numpanh := as.integer(sum[["NUMPANH"]])]
+  }
+  
+  # >>> FILTRO CLAVE: quedarnos solo con filas que tienen llave anual válida
+  # exige conglome & vivienda; y si existe 'hogar' en este año, también exigirlo
+  if ("hogar" %in% names(dt)) {
+    dt <- dt[ !is.na(conglome) & !is.na(vivienda) & !is.na(hogar) ]
+  } else {
+    dt <- dt[ !is.na(conglome) & !is.na(vivienda) ]
+  }
+  
+  # ordenar (prolijidad)
+  first <- intersect(c("anio","numpanh","conglome","vivienda","hogar","conglome_base","vivienda_base"), names(dt))
+  setcolorder(dt, c(first, setdiff(names(dt), first)))
+  
+  chunks[[i]] <- dt
+  rm(dt); gc()
+}
+
+chunks <- Filter(Negate(is.null), chunks)
+if (!length(chunks)) stop("No se encontraron columnas _20.._24 en 'Sumarias'.")
+sum_long <- rbindlist(chunks, use.names = TRUE, fill = TRUE)
+rm(chunks); gc()
+
+# -------- 3) Limpiezas y checks -----------------------------------------
+sum_long <- sum_long[rowSums(!is.na(sum_long)) > 0]
+
+# Completar llaves por si quedó algún NA tras el bind (muy raro post-filtro)
+if ("conglome_base" %in% names(sum_long)) sum_long[is.na(conglome), conglome := conglome_base]
+if ("vivienda_base" %in% names(sum_long)) sum_long[is.na(vivienda), vivienda := vivienda_base]
+
+# Chequeo llaves mínimas
+need_min <- c("anio","conglome","vivienda")
+if (!all(need_min %in% names(sum_long))) {
+  stop(sprintf("Faltan llaves mínimas: %s", paste(setdiff(need_min, names(sum_long)), collapse=", ")))
+}
+# Si este módulo trae HOGAR_YY, aquí ya es 'hogar' y debería existir:
+if ("hogar" %in% names(sum_long)) {
+  # nada extra; ya filtramos exigiendo hogar cuando aplica
+}
+
+# -------- 4) Desduplicación hogar–año -----------------------------------
+setDT(sum_long)
+sum_long <- unique(sum_long)
+
+if ("numpanh" %in% names(sum_long)) {
+  # preferimos (numpanh, anio)
+  dups <- sum_long[, .N, by = .(numpanh, anio)][N > 1, .(numpanh, anio)]
+  if (nrow(dups) > 0) {
+    no_dup  <- sum_long[!dups, on = .(numpanh, anio)]
+    dup_blk <- sum_long[ dups, on = .(numpanh, anio)]
+    priori  <- intersect(c("conglome","vivienda","hogar","facpob07","factor07","facpob","factor_p"), names(dup_blk))
+    if (!length(priori)) priori <- c("conglome","vivienda","hogar")
+    dup_blk[, score__ := rowSums(!is.na(.SD)), .SDcols = priori]
+    best_dup <- dup_blk[, .SD[which.max(score__)], by = .(numpanh, anio)][, score__ := NULL]
+    sum_long <- rbindlist(list(no_dup, best_dup), use.names = TRUE)
+  }
+} else {
+  # fallback: (conglome, vivienda, hogar, anio)
+  key_need <- c("conglome","vivienda","hogar","anio")
+  if (!all(key_need %in% names(sum_long))) {
+    stop("No hay llaves suficientes para deduplicar Sumarias.")
+  }
+  dups <- sum_long[, .N, by = .(conglome, vivienda, hogar, anio)][N > 1, .(conglome, vivienda, hogar, anio)]
+  if (nrow(dups) > 0) {
+    no_dup  <- sum_long[!dups, on = .(conglome, vivienda, hogar, anio)]
+    dup_blk <- sum_long[ dups, on = .(conglome, vivienda, hogar, anio)]
+    priori  <- intersect(c("facpob07","factor07","facpob","factor_p"), names(dup_blk))
+    if (!length(priori)) priori <- character(0)
+    if (length(priori)) dup_blk[, score__ := rowSums(!is.na(.SD)), .SDcols = priori] else dup_blk[, score__ := 0L]
+    best_dup <- dup_blk[, .SD[which.max(score__)], by = .(conglome, vivienda, hogar, anio)][, score__ := NULL]
+    sum_long <- rbindlist(list(no_dup, best_dup), use.names = TRUE)
+  }
+}
+
+# -------- 5) IDs / resúmenes / asserts ---------------------------------
+
+# IDs hogar
+if ("numpanh" %in% names(sum_long)) {
+  sum_long[, hogar_id_panel := paste(anio, conglome, vivienda, numpanh, sep = "-")]
+}
+
+if ("hogar" %in% names(sum_long)) {
+  sum_long[, hogar_id_oper := paste(anio, conglome, vivienda, hogar, sep = "-")]
+} else {
+  sum_long[, hogar_id_oper := paste(anio, conglome, vivienda, sep = "-")]
+}
+
+cat("Dimensiones long (sum_long): "); print(dim(sum_long))
+
+cat("\nNA en llaves (sum_long):\n")
+print(sum_long[, .(
+  na_anio     = sum(is.na(anio)),
+  na_numpanh  = if ("numpanh" %in% names(sum_long)) sum(is.na(numpanh)) else NA_integer_,
+  na_conglome = sum(is.na(conglome)),
+  na_vivienda = sum(is.na(vivienda)),
+  na_hogar    = if ("hogar" %in% names(sum_long)) sum(is.na(hogar)) else NA_integer_
+)])
+
+cat("\nDuplicados hogar–año (debería estar vacío):\n")
+if ("numpanh" %in% names(sum_long)) {
+  print(sum_long[, .N, by = .(numpanh, anio)][N > 1][order(-N)])
+} else if ("hogar" %in% names(sum_long)) {
+  print(sum_long[, .N, by = .(conglome, vivienda, hogar, anio)][N > 1][order(-N)])
+} else {
+  print(sum_long[, .N, by = .(conglome, vivienda, anio)][N > 1][order(-N)])
+}
+# -------- 6) Pesos unificados (w) ---------------------------------------
+cand_w <- intersect(c("facpob07","factor07","facpob","factor_p"), names(sum_long))
+sum_long[, w := as.numeric(NA)]
+for (cn in cand_w) sum_long[is.na(w) & !is.na(get(cn)), w := as.numeric(get(cn))]
+if (all(is.na(sum_long$w))) cat("\n(Nota) No se detectaron pesos válidos (w); ret_hh_total_w saldrá NA.\n")
+
+# -------- 7) Retenciones de hogar (total / ponderada) -------------------
+ret_hh_total <- function(dt, y1, y2) {
+  if ("numpanh" %in% names(dt)) {
+    S1 <- dt[anio == y1, unique(numpanh)]
+    S2 <- dt[anio == y2, unique(numpanh)]
+  } else if ("hogar" %in% names(dt)) {
+    S1 <- dt[anio == y1, unique(paste(conglome, vivienda, hogar, sep="-"))]
+    S2 <- dt[anio == y2, unique(paste(conglome, vivienda, hogar, sep="-"))]
+  } else {
+    S1 <- dt[anio == y1, unique(paste(conglome, vivienda, sep="-"))]
+    S2 <- dt[anio == y2, unique(paste(conglome, vivienda, sep="-"))]
+  }
+  if (length(S1) == 0) return(NA_real_)
+  length(intersect(S1, S2)) / length(S1)
+}
+
+ret_hh_total_w <- function(dt, y1, y2, wvar = "w") {
+  if (!(wvar %in% names(dt))) return(NA_real_)
+  if ("numpanh" %in% names(dt)) {
+    base <- dt[anio == y1, .(id = numpanh, w = as.numeric(get(wvar)))]
+    seg  <- dt[anio == y2, .(id = numpanh)][, in_next := 1L]
+  } else if ("hogar" %in% names(dt)) {
+    base <- dt[anio == y1, .(id = paste(conglome, vivienda, hogar, sep="-"), w = as.numeric(get(wvar)))]
+    seg  <- dt[anio == y2, .(id = paste(conglome, vivienda, hogar, sep="-"))][, in_next := 1L]
+  } else {
+    base <- dt[anio == y1, .(id = paste(conglome, vivienda, sep="-"), w = as.numeric(get(wvar)))]
+    seg  <- dt[anio == y2, .(id = paste(conglome, vivienda, sep="-"))][, in_next := 1L]
+  }
+  setkey(base, id); setkey(seg, id)
+  m <- seg[base]
+  if (!nrow(m)) return(NA_real_)
+  m[is.na(in_next), in_next := 0L]
+  den <- sum(m$w, na.rm = TRUE); if (den == 0) return(NA_real_)
+  sum(m$w * m$in_next, na.rm = TRUE) / den
+}
+
+yrs <- sort(unique(sum_long$anio))
+if (length(yrs) >= 2) {
+  pairs <- data.table(y1 = yrs[-length(yrs)], y2 = yrs[-1L])
+  ret_tab <- pairs[, .(
+    transicion     = paste0(y1, "→", y2),
+    ret_hh_total   = mapply(function(a,b) ret_hh_total(sum_long, a, b), y1, y2),
+    ret_hh_total_w = mapply(function(a,b) ret_hh_total_w(sum_long, a, b, "w"), y1, y2)
+  )]
+  cat("\nRetenciones de hogar (sum_long):\n"); print(ret_tab)
+} else {
+  cat("\n(Nota) Solo hay un año en 'sum_long'; no se calculan retenciones.\n")
+}
+
+# -------- 8) Guardar ----------------------------------------------------
+arrow::write_parquet(
+  sum_long,
+  "C:/Users/matia/Desktop/bases de datos/sum_long_2020_2024_FAST.parquet",
+  compression = "zstd"
+)
+fwrite(sum_long, "C:/Users/matia/Desktop/bases de datos/sum_long_2020_2024_FAST.csv")
+
+cat("\nListo. sum_long hogar×año (FAST) usando HOGAR_YY, NUMPANH global, llaves anuales filtradas, pesos y retenciones.\n")
+

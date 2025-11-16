@@ -1,0 +1,285 @@
+# ============================================
+# ENAHO Panel 2020–2024 | Módulo Salud (FAST)
+# - Solo data.table
+# - Procesa año por año (_20.._24), renombra quitando _YY y apila
+# - Parche de duplicados de nombres
+# - Retenciones: total, ponderada y panel (si hay flags desde Miembros)
+# ============================================
+
+library(data.table)
+library(stringr)
+library(arrow)
+
+# Rendimiento
+data.table::setDTthreads(percent = 100)
+options(scipen = 999)
+
+# -------- 0) Cargar -----------------------------------------------------
+# Ruta y archivo (Windows: usa \\ o /)
+ruta_salud <- "C:/Users/matia/Desktop/bases de datos/salud/salud (2020-2024).csv"
+sal <- data.table::fread(ruta_salud, encoding = "Latin-1", header = TRUE, showProgress = TRUE)
+setDT(sal)
+
+# -------- 1) Normalización de nombres + poda duplicados -----------------
+oldn <- names(sal)
+newn <- oldn |>
+  enc2utf8() |>
+  (\(x) gsub("Ã‘", "Ñ", x, fixed = TRUE))() |>
+  (\(x) gsub("Ã±", "Ñ", x, fixed = TRUE))() |>
+  (\(x) chartr("ñÑ", "ÑÑ", x))() |>
+  toupper()
+setnames(sal, old = oldn, new = newn)
+
+# Parche: elimina columnas duplicadas conservando la primera
+if (any(duplicated(names(sal)))) {
+  n_dups <- sum(duplicated(names(sal)))
+  sal <- sal[, .SD, .SDcols = which(!duplicated(names(sal)))]
+  cat(sprintf("\n[Parche] Salud: se eliminaron %d columnas duplicadas.\n", n_dups))
+}
+
+# p201pcor como texto (si existe)
+if ("P201PCOR" %in% names(sal)) sal[, P201PCOR := as.character(P201PCOR)]
+
+# -------- 2) Construir tabla por año y apilar ---------------------------
+# Claves útiles por año (con sufijo)
+keys_yy <- c("CONGLOME","VIVIENDA","HOGAR","CODPERSO","NUMPANH",
+             "P201P","FACPOB07","FACTOR07","FACPOB","FACTOR_P",
+             "NCONGLOME","SUB_CONGLOME")
+
+years <- 20:24
+chunks <- vector("list", length(years))
+
+for (i in seq_along(years)) {
+  yy <- sprintf("%02d", years[i])
+  
+  # 2.1) columnas que terminan en _yy (p. ej., _20)
+  pattern <- paste0("_", yy, "$")
+  cols_yy <- grep(pattern, names(sal), value = TRUE)
+  
+  # incluye llaves/pesos esperados si existen
+  want_keys <- paste0(keys_yy, "_", yy)
+  keep <- unique(c(cols_yy, intersect(want_keys, names(sal))))
+  
+  # 2.2) si no hay columnas de ese año, saltar
+  if (length(keep) == 0L) next
+  
+  # 2.3) subset
+  dt <- sal[, ..keep]
+  
+  # 2.4) renombra quitando _yy → nombres base
+  base_names <- sub(pattern, "", names(dt))
+  setnames(dt, names(dt), base_names)
+  
+  # 2.5) minúsculas
+  setnames(dt, names(dt), tolower(names(dt)))
+  
+  # 2.6) arregla año mal codificado (año/aÑo/aã‘o → anio_cal)
+  if ("año"  %in% names(dt)) setnames(dt, "año", "anio_cal")
+  if ("aÑo"  %in% names(dt)) setnames(dt, "aÑo", "anio_cal")
+  if ("aã‘o" %in% names(dt)) setnames(dt, "aã‘o", "anio_cal")
+  
+  # 2.7) reconstruye claves si faltan
+  if (!"conglome" %in% names(dt) && "nconglome" %in% names(dt)) dt[, conglome := nconglome]
+  if (!"p201pcor" %in% names(dt) && "P201PCOR" %in% names(sal)) dt[, p201pcor := sal[["P201PCOR"]]]
+  
+  # 2.8) tag de año numérico
+  dt[, anio := as.integer(paste0("20", yy))]
+  
+  # 2.9) orden sugerido
+  first_cols <- c("anio","p201pcor","conglome","vivienda","hogar","numpanh","codperso")
+  first_cols <- intersect(first_cols, names(dt))
+  setcolorder(dt, c(first_cols, setdiff(names(dt), first_cols)))
+  
+  chunks[[i]] <- dt
+  rm(dt); gc()
+}
+
+# 2.10) unir años disponibles
+chunks <- Filter(Negate(is.null), chunks)
+if (length(chunks) == 0L) stop("No se encontraron columnas _20.._24 en el archivo de Salud.")
+salud_long <- rbindlist(chunks, use.names = TRUE, fill = TRUE)
+rm(chunks); gc()
+
+# -------- 3) Limpiezas y checks básicos ---------------------------------
+# Filtra filas vacías
+salud_long <- salud_long[rowSums(!is.na(salud_long)) > 0]
+
+# Llaves mínimas
+need <- c("conglome","vivienda","hogar","codperso")
+has_need <- need %in% names(salud_long)
+if (!all(has_need)) stop(sprintf("Faltan llaves mínimas: %s", paste(need[!has_need], collapse=", ")))
+salud_long <- salud_long[!is.na(conglome) & !is.na(vivienda) & !is.na(hogar) & !is.na(codperso)]
+
+# Tipos
+if ("p201pcor" %in% names(salud_long)) salud_long[, p201pcor := as.character(p201pcor)]
+if ("numpanh"  %in% names(salud_long)) salud_long[, numpanh  := as.integer(numpanh)]
+
+# -------- 4) Desduplicación persona–año ---------------------------------
+setDT(salud_long)
+salud_long <- unique(salud_long)  # duplicados exactos
+
+dups <- salud_long[, .N, by = .(p201pcor, anio)][N > 1, .(p201pcor, anio)]
+if (nrow(dups) > 0) {
+  no_dup  <- salud_long[!dups, on = .(p201pcor, anio)]
+  dup_blk <- salud_long[ dups, on = .(p201pcor, anio)]
+  
+  # columnas prioritarias para el score (llaves + alguna de salud si existe)
+  priori <- intersect(
+    c("conglome","vivienda","hogar","numpanh","codperso","p201p","facpob07","factor07","facpob","factor_p"),
+    names(dup_blk)
+  )
+  if (length(priori) == 0L) priori <- c("conglome","vivienda","hogar","numpanh","codperso")
+  
+  dup_blk[, score__ := rowSums(!is.na(.SD)), .SDcols = priori]
+  best_dup <- dup_blk[, .SD[which.max(score__)], by = .(p201pcor, anio)][, score__ := NULL]
+  salud_long <- rbindlist(list(no_dup, best_dup), use.names = TRUE)
+  rm(no_dup, dup_blk, best_dup); gc()
+}
+
+# -------- 5) IDs / resúmenes / asserts ---------------------------------
+# IDs
+if ("numpanh" %in% names(salud_long)) salud_long[, hogar_id_panel := paste(anio, conglome, vivienda, numpanh, sep = "-")]
+salud_long[, persona_id := paste(anio, p201pcor, sep = "-")]
+
+cat("Dimensiones long (salud): "); print(dim(salud_long))
+
+cat("\nNA en llaves (salud):\n")
+print(
+  salud_long[ , .(
+    na_p201pcor = sum(is.na(p201pcor)),
+    na_anio     = sum(is.na(anio)),
+    na_numpanh  = if ("numpanh" %in% names(salud_long)) sum(is.na(numpanh)) else NA_integer_,
+    na_conglome = sum(is.na(conglome)),
+    na_vivienda = sum(is.na(vivienda)),
+    na_hogar    = sum(is.na(hogar)),
+    na_codperso = sum(is.na(codperso))
+  )]
+)
+
+cat("\nDuplicados persona–año (debería estar vacío):\n")
+print( salud_long[ , .N, by = .(p201pcor, anio)][N > 1][order(-N)] )
+
+# Resumen tamaño de hogar (control simple)
+hhsize <- salud_long[, .N, by = .(anio, conglome, vivienda, hogar)][, N := as.numeric(N)]
+hhsize_res <- hhsize[
+  , .(
+    p1  = quantile(N, 0.01, type = 7, na.rm = TRUE),
+    p5  = quantile(N, 0.05, type = 7, na.rm = TRUE),
+    p50 = median(N, na.rm = TRUE),
+    p95 = quantile(N, 0.95, type = 7, na.rm = TRUE),
+    p99 = quantile(N, 0.99, type = 7, na.rm = TRUE),
+    max = max(N, na.rm = TRUE)
+  ),
+  by = anio
+][order(anio)]
+print(hhsize_res)
+
+# Asserts (ajusta si prefieres auditar sin abortar)
+stopifnot(salud_long[, .N, by = .(p201pcor, anio)][, all(N == 1)])      # persona–año único
+if ("numpanh" %in% names(salud_long)) stopifnot(sum(is.na(salud_long$numpanh)) == 0)
+
+# -------- 6) Pesos unificados (w) ---------------------------------------
+# Busca el mejor peso disponible por año
+cand_w <- intersect(c("facpob07","factor07","facpob","factor_p"), names(salud_long))
+salud_long[, w := as.numeric(NA)]
+for (cn in cand_w) salud_long[is.na(w) & !is.na(get(cn)), w := as.numeric(get(cn))]
+if (all(is.na(salud_long$w))) cat("\n(Nota) Salud: no se detectaron pesos válidos (w).\n")
+
+# -------- 6.bis) (Opcional) Traer flags de panel desde Miembros ---------
+ruta_miembros <- "C:/Users/matia/Desktop/bases de datos/miembros_long_2020_2024.parquet"
+if (file.exists(ruta_miembros)) {
+  ml <- arrow::read_parquet(ruta_miembros); setDT(ml)
+  if ("p201pcor" %in% names(ml)) ml[, p201pcor := as.character(p201pcor)]
+  if ("anio" %in% names(ml))     ml[, anio := as.integer(anio)]
+  
+  # Detecta flags disponibles (pares y acumulados con/sin 's')
+  pp_names <- grep("^perpanel(\\d{2}\\d{2}|20(20|21|22|23|24))s?$", names(ml), value = TRUE)
+  if (length(pp_names) > 0) {
+    # Trae todos los flags y los pega por persona–año (left join)
+    setkey(salud_long, p201pcor, anio); setkey(ml, p201pcor, anio)
+    # Sólo nos quedamos con p201pcor, anio y flags para no inflar memoria
+    ml_flags <- ml[, c("p201pcor","anio", pp_names), with = FALSE]
+    salud_long <- ml_flags[salud_long]
+    cat("\n[Info] Salud: flags de panel pegados desde Miembros.\n")
+  } else {
+    cat("\n(Nota) Miembros no tiene columnas perpanel*; ret_panel quedará en NA.\n")
+  }
+  
+  # Completar pesos desde Miembros si faltan
+  if (all(is.na(salud_long$w))) {
+    cand_w_mi <- intersect(c("facpob07","factor07","facpob","factor_p"), names(ml))
+    if (length(cand_w_mi) > 0) {
+      wname <- cand_w_mi[1L]
+      ml_w  <- ml[, .(p201pcor, anio, w_mi = as.numeric(get(wname)))]
+      setkey(ml_w, p201pcor, anio)
+      salud_long <- ml_w[salud_long]
+      if (!"w" %in% names(salud_long)) salud_long[, w := as.numeric(NA)]
+      salud_long[is.na(w) & !is.na(w_mi), w := w_mi]
+      salud_long[, w_mi := NULL]
+      cat(sprintf("\n[Info] Salud: pesos '%s' traídos desde Miembros para completar 'w'.\n", wname))
+    }
+  }
+} else {
+  cat("\n(Atención) No encontré el parquet de Miembros; no se pegaron flags/pesos.\n")
+}
+
+# -------- 7) Retenciones (total / ponderada / panel) --------------------
+ret_total <- function(dt, y1, y2) {
+  S1 <- dt[anio == y1, unique(p201pcor)]
+  S2 <- dt[anio == y2, unique(p201pcor)]
+  if (length(S1) == 0) return(NA_real_)
+  length(intersect(S1, S2)) / length(S1)
+}
+ret_total_w <- function(dt, y1, y2, wvar = "w") {
+  if (!(wvar %in% names(dt))) return(NA_real_)
+  base <- dt[anio == y1, .(p201pcor, w = as.numeric(get(wvar)))]; setkey(base, p201pcor)
+  seg  <- dt[anio == y2, .(p201pcor)]; seg[, in_next := 1L]; setkey(seg, p201pcor)
+  m <- seg[base]; if (!nrow(m)) return(NA_real_)
+  m[is.na(in_next), in_next := 0L]
+  den <- sum(m$w, na.rm = TRUE); if (den == 0) return(NA_real_)
+  sum(m$w * m$in_next, na.rm = TRUE) / den
+}
+
+# Flag flexible para panel (considera pares 21-22, acumulados 2022 y variantes 's')
+.perpanel_flag_for <- function(dt, y1, y2) {
+  td <- function(y) sprintf("%02d", as.integer(y) %% 100)
+  cand <- c(
+    paste0("perpanel", y2),                   # perpanel2022
+    paste0("perpanel", y2, "s"),              # perpanel2022s
+    paste0("perpanel", td(y1), td(y2)),       # perpanel2122
+    paste0("perpanel", td(y1), td(y2), "s")   # perpanel2122s
+  )
+  cand[cand %in% names(dt)][1]
+}
+ret_panel <- function(dt, y1, y2) {
+  flag <- .perpanel_flag_for(dt, y1, y2)
+  if (is.na(flag)) return(NA_real_)
+  base_ids <- dt[anio == y1 & get(flag) == 1, unique(p201pcor)]
+  if (!length(base_ids)) return(NA_real_)
+  seg_ids  <- dt[anio == y2, unique(p201pcor)]  # no filtramos con el mismo flag para evitar tautología
+  length(intersect(base_ids, seg_ids)) / length(base_ids)
+}
+
+yrs <- sort(unique(salud_long$anio))
+if (length(yrs) >= 2) {
+  pairs <- data.table(y1 = yrs[-length(yrs)], y2 = yrs[-1L])
+  ret_tab <- pairs[, .(
+    transicion  = paste0(y1, "→", y2),
+    ret_total   = mapply(function(a,b) ret_total(salud_long, a, b), y1, y2),
+    ret_total_w = mapply(function(a,b) ret_total_w(salud_long, a, b, "w"), y1, y2),
+    ret_panel   = mapply(function(a,b) ret_panel(salud_long, a, b), y1, y2)
+  )]
+  cat("\nRetenciones (salud):\n"); print(ret_tab)
+} else {
+  cat("\n(Nota) Solo hay un año en 'salud_long'; no es posible calcular retenciones.\n")
+}
+
+# -------- 8) Guardar ----------------------------------------------------
+arrow::write_parquet(
+  salud_long,
+  "C:/Users/matia/Desktop/bases de datos/salud_long_2020_2024.parquet",
+  compression = "zstd"
+)
+fwrite(salud_long, "C:/Users/matia/Desktop/bases de datos/salud_long_2020_2024.csv")
+
+cat("\nListo. Salud persona×año (FAST) con llaves limpias y retenciones.\n")

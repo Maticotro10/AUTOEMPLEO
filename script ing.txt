@@ -1,0 +1,253 @@
+# ============================================
+# ENAHO Panel 2020–2024 | Módulo Ingresos (FAST v2)
+# - Solo data.table
+# - Procesa año por año (_20.._24), renombra quitando _YY y apila
+# - Evita pivot_longer global (menos RAM)
+# ============================================
+
+library(data.table)
+library(stringr)
+library(arrow)
+
+# Rendimiento
+data.table::setDTthreads(percent = 100)
+options(scipen = 999)
+
+# -------- 0) Cargar -----------------------------------------------------
+ruta_ing <- "C:/Users/matia/Desktop/bases de datos/ingresos/Empleo e Ingresos (2020-2024).csv"
+ing <- data.table::fread(ruta_ing, encoding = "Latin-1", header = TRUE, showProgress = TRUE)
+setDT(ing)
+
+# -------- 1) Normalización de nombres + poda duplicados -----------------
+oldn <- names(ing)
+newn <- oldn |>
+  enc2utf8() |>
+  (\(x) gsub("Ã‘", "Ñ", x, fixed = TRUE))() |>
+  (\(x) gsub("Ã±", "Ñ", x, fixed = TRUE))() |>
+  (\(x) chartr("ñÑ", "ÑÑ", x))() |>
+  toupper()
+setnames(ing, old = oldn, new = newn)
+
+# Parche: elimina columnas duplicadas conservando la primera
+if (any(duplicated(names(ing)))) {
+  n_dups <- sum(duplicated(names(ing)))
+  ing <- ing[, .SD, .SDcols = which(!duplicated(names(ing)))]
+  cat(sprintf("\n[Parche] Se eliminaron %d columnas duplicadas.\n", n_dups))
+}
+
+# p201pcor como texto (si existe)
+if ("P201PCOR" %in% names(ing)) ing[, P201PCOR := as.character(P201PCOR)]
+
+# -------- 2) Helper: construir tabla por año y apilar -------------------
+# Claves útiles por año (con sufijo)
+keys_yy <- c("CONGLOME", "VIVIENDA", "HOGAR", "CODPERSO", "NUMPANH",
+             "P201P", "FACPOB07", "NCONGLOME", "SUB_CONGLOME")
+
+years <- 20:24
+chunks <- vector("list", length(years))
+
+for (i in seq_along(years)) {
+  yy <- sprintf("%02d", years[i])
+  
+  # 2.1) patrón de columnas que terminan en _yy (p. ej., _20)
+  pattern <- paste0("_", yy, "$")
+  cols_yy <- grep(pattern, names(ing), value = TRUE)
+  
+  # incluye llaves esperadas de ese año si existen
+  want_keys <- paste0(keys_yy, "_", yy)
+  keep <- unique(c(cols_yy, intersect(want_keys, names(ing))))
+  
+  # 2.2) si no hay columnas de ese año, saltar
+  if (length(keep) == 0L) next
+  
+  # 2.3) subset RAM-friendly
+  dt <- ing[, ..keep]
+  
+  # 2.4) renombra quitando el sufijo _yy → nombres "base"
+  base_names <- sub(pattern, "", names(dt))
+  setnames(dt, names(dt), base_names)
+  
+  # 2.5) a minúsculas
+  setnames(dt, names(dt), tolower(names(dt)))
+  
+  # 2.6) arregla año mal codificado si llegó como "año"/"aÑo"/"aã‘o"
+  if ("año"  %in% names(dt)) setnames(dt, "año", "anio_cal")
+  if ("aÑo"  %in% names(dt)) setnames(dt, "aÑo", "anio_cal")
+  if ("aã‘o" %in% names(dt)) setnames(dt, "aã‘o", "anio_cal")
+  
+  # 2.7) reconstruye claves si faltan (coalesce limitado)
+  if (!"conglome" %in% names(dt) && "nconglome" %in% names(dt)) dt[, conglome := nconglome]
+  
+  # si p201pcor falta en este chunk pero existe base en ing, la copio (alineación por filas)
+  if (!"p201pcor" %in% names(dt) && "P201PCOR" %in% names(ing)) dt[, p201pcor := ing[["P201PCOR"]]]
+  
+  # 2.8) tag de año numérico
+  dt[, anio := as.integer(paste0("20", yy))]
+  
+  # 2.9) ordena columnas (opcional)
+  first_cols <- c("anio", "p201pcor", "conglome", "vivienda", "hogar", "numpanh", "codperso")
+  first_cols <- intersect(first_cols, names(dt))
+  setcolorder(dt, c(first_cols, setdiff(names(dt), first_cols)))
+  
+  chunks[[i]] <- dt
+  rm(dt); gc()
+}
+
+# 2.10) unir años disponibles
+chunks <- Filter(Negate(is.null), chunks)
+if (length(chunks) == 0L) stop("No se encontraron columnas _20.._24 en el archivo de Ingresos.")
+ing_long <- rbindlist(chunks, use.names = TRUE, fill = TRUE)
+rm(chunks); gc()
+
+# -------- 3) Limpiezas y checks básicos ---------------------------------
+# Filtra filas “vacías”
+ing_long <- ing_long[rowSums(!is.na(ing_long)) > 0]
+
+# Exige llaves operativas mínimas (conglome, vivienda, hogar, codperso)
+need <- c("conglome","vivienda","hogar","codperso")
+has_need <- need %in% names(ing_long)
+if (!all(has_need)) {
+  stop(sprintf("Faltan llaves mínimas: %s", paste(need[!has_need], collapse=", ")))
+}
+ing_long <- ing_long[!is.na(conglome) & !is.na(vivienda) & !is.na(hogar) & !is.na(codperso)]
+
+# Asegura tipos clave
+if ("p201pcor" %in% names(ing_long)) ing_long[, p201pcor := as.character(p201pcor)]
+if ("numpanh"  %in% names(ing_long)) ing_long[, numpanh  := as.integer(numpanh)]
+
+# -------- 4) Desduplicación persona–año (FAST) --------------------------
+setDT(ing_long)
+ing_long <- unique(ing_long)  # exactos
+
+# Duplicados por persona–año
+dups <- ing_long[, .N, by = .(p201pcor, anio)][N > 1, .(p201pcor, anio)]
+if (nrow(dups) > 0) {
+  no_dup  <- ing_long[!dups, on = .(p201pcor, anio)]
+  dup_blk <- ing_long[ dups, on = .(p201pcor, anio)]
+  
+  # score__ con columnas prioritarias (ligero)
+  priori <- intersect(
+    c("conglome","vivienda","hogar","numpanh","codperso","p201p","facpob07"),
+    names(dup_blk)
+  )
+  if (length(priori) == 0L) priori <- c("conglome","vivienda","hogar","numpanh","codperso")
+  
+  dup_blk[, score__ := rowSums(!is.na(.SD)), .SDcols = priori]
+  best_dup <- dup_blk[, .SD[which.max(score__)], by = .(p201pcor, anio)][, score__ := NULL]
+  ing_long <- rbindlist(list(no_dup, best_dup), use.names = TRUE)
+  rm(no_dup, dup_blk, best_dup); gc()
+}
+
+# -------- 5) IDs / asserts / resúmenes ----------------------------------
+# IDs
+if ("numpanh" %in% names(ing_long)) ing_long[, hogar_id_panel := paste(anio, conglome, vivienda, numpanh, sep = "-")]
+ing_long[, persona_id := paste(anio, p201pcor, sep = "-")]
+
+cat("Dimensiones long (ingresos): "); print(dim(ing_long))
+
+cat("\nNA en llaves (ingresos):\n")
+print(
+  ing_long[ , .(
+    na_p201pcor = sum(is.na(p201pcor)),
+    na_anio     = sum(is.na(anio)),
+    na_numpanh  = if ("numpanh" %in% names(ing_long)) sum(is.na(numpanh)) else NA_integer_,
+    na_conglome = sum(is.na(conglome)),
+    na_vivienda = sum(is.na(vivienda)),
+    na_hogar    = sum(is.na(hogar)),
+    na_codperso = sum(is.na(codperso))
+  )]
+)
+
+cat("\nDuplicados persona–año (debería estar vacío):\n")
+print( ing_long[ , .N, by = .(p201pcor, anio)][N > 1][order(-N)] )
+
+# Resumen tamaño hogar
+hhsize <- ing_long[, .N, by = .(anio, conglome, vivienda, hogar)][, N := as.numeric(N)]
+hhsize_res <- hhsize[
+  , .(
+    p1  = quantile(N, 0.01, type = 7, na.rm = TRUE),
+    p5  = quantile(N, 0.05, type = 7, na.rm = TRUE),
+    p50 = median(N, na.rm = TRUE),
+    p95 = quantile(N, 0.95, type = 7, na.rm = TRUE),
+    p99 = quantile(N, 0.99, type = 7, na.rm = TRUE),
+    max = max(N, na.rm = TRUE)
+  ),
+  by = anio
+][order(anio)]
+print(hhsize_res)
+
+# Asserts fuertes
+stopifnot(ing_long[, .N, by = .(p201pcor, anio)][, all(N == 1)])      # persona–año único
+if ("numpanh" %in% names(ing_long)) stopifnot(sum(is.na(ing_long$numpanh)) == 0)  # NUMPANH sin NA
+
+# -------- 6) Unificación de pesos (w) -----------------------------------
+# Crea 'w' priorizando facpob07 > factor07 > facpob > factor_p
+cand_w <- intersect(c("facpob07","factor07","facpob","factor_p"), names(ing_long))
+ing_long[, w := as.numeric(NA)]
+for (cn in cand_w) ing_long[is.na(w) & !is.na(get(cn)), w := as.numeric(get(cn))]
+if (all(is.na(ing_long$w))) cat("\n(Nota) No se detectaron pesos válidos (w) para ret_total_w; se reportará NA.\n")
+
+# -------- 7) Retenciones (total / ponderada / panel) --------------------
+ret_total <- function(dt, y1, y2) {
+  S1 <- dt[anio == y1, unique(p201pcor)]
+  S2 <- dt[anio == y2, unique(p201pcor)]
+  if (length(S1) == 0) return(NA_real_)
+  length(intersect(S1, S2)) / length(S1)
+}
+ret_total_w <- function(dt, y1, y2, wvar = "w") {
+  if (!(wvar %in% names(dt))) return(NA_real_)
+  base <- dt[anio == y1, .(p201pcor, w = as.numeric(get(wvar)))]; setkey(base, p201pcor)
+  seg  <- dt[anio == y2, .(p201pcor)]; seg[, in_next := 1L]; setkey(seg, p201pcor)
+  m <- seg[base] # left join sobre base
+  if (!nrow(m)) return(NA_real_)
+  m[is.na(in_next), in_next := 0L]
+  den <- sum(m$w, na.rm = TRUE)
+  if (den == 0) return(NA_real_)
+  sum(m$w * m$in_next, na.rm = TRUE) / den
+}
+ret_panel <- function(dt, y1, y2, exigir_flag_en_y2 = TRUE) {
+  if (!("perpanel" %in% names(dt))) return(NA_real_)
+  base <- dt[anio == y1 & perpanel == 1, unique(p201pcor)]
+  if (length(base) == 0) return(NA_real_)
+  seg  <- if (exigir_flag_en_y2) dt[anio == y2 & perpanel == 1, unique(p201pcor)] else dt[anio == y2, unique(p201pcor)]
+  length(intersect(base, seg)) / length(base)
+}
+
+yrs <- sort(unique(ing_long$anio))
+if (length(yrs) >= 2) {
+  pairs <- data.table(y1 = yrs[-length(yrs)], y2 = yrs[-1L])
+  
+  ret_tab <- pairs[, .(
+    transicion  = paste0(y1, "→", y2),
+    ret_total   = mapply(function(a,b) ret_total(ing_long, a, b), y1, y2),
+    ret_total_w = mapply(function(a,b) ret_total_w(ing_long, a, b, "w"), y1, y2),
+    ret_panel   = mapply(function(a,b) ret_panel(ing_long, a, b), y1, y2)
+  )]
+  
+  cat("\nRetenciones (ingresos):\n")
+  print(ret_tab)
+} else {
+  cat("\n(Nota) Solo hay un año en 'ing_long'; no es posible calcular retenciones.\n")
+}
+
+# -------- 8) Guardar ----------------------------------------------------
+arrow::write_parquet(
+  ing_long,
+  "C:/Users/matia/Desktop/bases de datos/ingresos_long_2020_2024.parquet",
+  compression = "zstd"
+)
+fwrite(ing_long, "C:/Users/matia/Desktop/bases de datos/ingresos_long_2020_2024.csv")
+
+cat("\nListo. Ingresos persona×año (FAST v3) con retenciones calculadas.\n")
+
+View(ing_long)
+View(ing)
+
+ing_long[, .(min_p208a = min(p208a, na.rm = TRUE),
+             max_p208a = max(p208a, na.rm = TRUE))]
+
+ing[, .(min_p208a = min(p208a_20, na.rm = TRUE),
+             max_p208a = max(p208a, na.rm = TRUE))]
+
+
+"CONGLOME" %in% names(ing)

@@ -1,0 +1,180 @@
+# =========================================================
+# Panel selectivo (rápido): crea vistas, une lógicamente y
+# exporta SOLO las columnas/años que pidas por módulo.
+# (usa JOINs reales dentro de panel_export)
+# =========================================================
+
+library(DBI)
+library(duckdb)
+
+# --- 0) Directorio de trabajo ---
+setwd("C:/Users/matia/Desktop/union")
+
+# --- 1) Conexión limpia + PRAGMAs livianos ---
+try(dbDisconnect(con, shutdown = TRUE), silent = TRUE)
+con <- dbConnect(duckdb::duckdb(), dbdir = "panel.duckdb", read_only = FALSE)
+dbExecute(con, "PRAGMA threads=2;")
+dbExecute(con, "PRAGMA preserve_insertion_order=false;")
+dbExecute(con, "PRAGMA memory_limit='2GB';")  # si te falta RAM baja a '1GB'
+
+# --- 2) Vistas lectoras a tus .parquet (solo las que existan) ---
+files <- c(
+  cm  = "cm_panel_2020_2024.parquet",
+  edu = "edu_long.parquet",
+  ing = "ing_long_2020_2024.parquet",
+  sal = "salud_long_2020_2024.parquet"
+)
+mods  <- names(files)[file.exists(files)]
+stopifnot(length(mods) > 0)
+
+paths <- gsub("\\\\","/", file.path(getwd(), unname(files[mods])))
+for (i in seq_along(mods)) {
+  m <- mods[i]; p <- paths[i]
+  dbExecute(con, sprintf(
+    "CREATE OR REPLACE VIEW %s AS SELECT * FROM read_parquet('%s');", m, p
+  ))
+}
+cat("✅ Vistas creadas para:", paste(mods, collapse = ", "), "\n")
+
+# --- 3) Helper para listar columnas de una vista ---
+get_cols <- function(tbl) {
+  as.character(dbGetQuery(con, sprintf("DESCRIBE SELECT * FROM %s;", tbl))$column_name)
+}
+
+# --- 4) Función de exportación selectiva (JOINs reales) ---
+panel_export <- function(out_parquet,
+                         years = 2020:2024,
+                         pick = list(cm=character(0), edu=character(0), ing=character(0), sal=character(0)),
+                         suffix_on_conflict = TRUE,
+                         compression = "SNAPPY",
+                         base_mod_pref = "cm") {
+  
+  # vistas disponibles
+  mods_here <- intersect(c("cm","edu","ing","sal"), DBI::dbGetQuery(con, "SHOW TABLES;")$name)
+  stopifnot(length(mods_here) > 0)
+  
+  # elige base: 'cm' si existe; si no, la primera disponible
+  base_mod <- if (base_mod_pref %in% mods_here) base_mod_pref else mods_here[1]
+  otros    <- setdiff(mods_here, base_mod)
+  
+  # llaves que siempre vamos a traer desde la base
+  sel_cols <- c(
+    sprintf("%s.codperso_panel AS codperso_panel", base_mod),
+    sprintf("%s.anio AS anio", base_mod)
+  )
+  taken <- c("codperso_panel","anio")
+  
+  # helper interno de columnas
+  get_cols_local <- function(tbl) {
+    as.character(DBI::dbGetQuery(con, sprintf("DESCRIBE SELECT * FROM %s;", tbl))$column_name)
+  }
+  
+  # armar SELECT columna por columna según 'pick'
+  for (m in c("cm","edu","ing","sal")) {
+    if (!(m %in% mods_here)) next
+    cols <- get_cols_local(m)
+    want <- pick[[m]]
+    if (is.null(want) || !length(want)) next
+    
+    # soporta nombres exactos o regex
+    take <- unique(unlist(lapply(want, function(w) {
+      if (grepl("[\\^\\$\\[\\]\\(\\)\\|\\+\\*\\?\\.]", w)) grep(w, cols, value = TRUE) else intersect(cols, w)
+    })))
+    
+    take <- setdiff(take, c("codperso_panel","anio"))
+    if (!length(take)) next
+    
+    alias <- if (suffix_on_conflict) {
+      ifelse(take %in% taken, paste0(take, "_", m), take)
+    } else {
+      take[!(take %in% taken)]
+    }
+    
+    sel_cols <- c(sel_cols, paste0(m, ".", take, " AS ", alias))
+    taken    <- c(taken, alias)
+  }
+  
+  stopifnot(length(sel_cols) > 2)
+  
+  # FROM + LEFT JOINs reales usando USING(codperso_panel, anio)
+  joins <- ""
+  for (m in otros) {
+    joins <- paste0(joins, sprintf(" LEFT JOIN %s USING (codperso_panel, anio)", m))
+  }
+  
+  sql <- sprintf("
+    COPY (
+      SELECT
+        %s
+      FROM %s
+      %s
+      WHERE %s.anio IN (%s)
+    ) TO '%s' (FORMAT PARQUET, COMPRESSION %s);
+  ",
+                 paste(sel_cols, collapse = ",\n        "),
+                 base_mod, joins, base_mod,
+                 paste(sort(unique(as.integer(years))), collapse = ","),
+                 gsub("\\\\","/", out_parquet),
+                 toupper(compression)
+  )
+  
+  DBI::dbExecute(con, sql)
+  cat('✅ Export listo →', out_parquet, "\n")
+}
+
+# --- 5) Tus bloques EXACTOS ---
+pick_bloques <- list(
+  cm  = c("conglome","vivienda","hogar","p207","p208a","p209","ubigeo","dominio","estrato"),
+  edu = c("^p301","^p302"),
+  ing = c("p210","p517","p558a1","p558a5","p4034","d524a1","p558d","p558c","p300a"),
+  sal = c("p401h1","p401h6")
+)
+
+# --- 6) Exporta mini-panel (rápido y liviano) ---
+mini_out <- file.path(getwd(), "panel_mis_bloques_2020_2024.parquet")
+if (file.exists(mini_out)) unlink(mini_out)
+
+panel_export(out_parquet = mini_out,
+             years = 2020:2024,
+             pick  = pick_bloques,
+             suffix_on_conflict = TRUE,
+             compression = "SNAPPY")   # SNAPPY es rápido; si quieres más chico, ZSTD
+
+# --- 7) Chequeos rápidos ---
+dbGetQuery(con, sprintf("SELECT COUNT(*) AS filas FROM read_parquet('%s');", gsub("\\\\","/", mini_out)))
+dbGetQuery(con, sprintf("
+  SELECT * FROM read_parquet('%s')
+  ORDER BY anio, codperso_panel
+  LIMIT 5;", gsub("\\\\","/", mini_out)))
+
+
+library(DBI)
+library(duckdb)
+
+setwd("C:/Users/matia/Desktop/union")
+
+# Archivo que acabamos de construir:
+parquet_in <- file.path(getwd(), "panel_mis_bloques_2020_2024.parquet")
+stopifnot(file.exists(parquet_in))
+
+# Conexión liviana
+try(dbDisconnect(con, shutdown = TRUE), silent = TRUE)
+con <- dbConnect(duckdb::duckdb(), dbdir = "panel.duckdb", read_only = FALSE)
+dbExecute(con, "PRAGMA threads=2;")
+dbExecute(con, "PRAGMA preserve_insertion_order=false;")
+dbExecute(con, "PRAGMA memory_limit='2GB';")
+
+# ---------- 1) CSV único ----------
+csv_out <- file.path(getwd(), "panel_mis_bloques_2020_2024.csv")
+if (file.exists(csv_out)) unlink(csv_out)
+
+dbExecute(con, sprintf("
+  COPY (
+    SELECT * FROM read_parquet('%s')
+  ) TO '%s' (FORMAT CSV, HEADER, DELIMITER ',', QUOTE '\"', ESCAPE '\"');
+", gsub("\\\\","/", parquet_in), gsub("\\\\","/", csv_out)))
+cat("✅ CSV único -> ", csv_out, "\n", sep="")
+
+
+View(panel_bloques)
+# dbDisconnect(con, shutdown = TRUE)  # descomenta al terminar

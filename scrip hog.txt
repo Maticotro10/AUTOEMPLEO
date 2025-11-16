@@ -1,0 +1,236 @@
+# ============================================
+# ENAHO 2020–2024 | Características del Hogar y la Vivienda -> hogv_long (FAST)
+# ============================================
+
+library(data.table)
+library(stringr)
+library(arrow)
+
+data.table::setDTthreads(percent = 100)
+options(scipen = 999)
+
+# -------- 0) Cargar -----------------------------------------------------
+ruta_hogv <- "C:/Users/matia/Desktop/bases de datos/Características de los miembros del Hogar (2020-2024)/Características de los Miembros del Hogar (2020-2024).csv"
+hogv <- data.table::fread(ruta_hogv, encoding = "Latin-1", header = TRUE, showProgress = TRUE)
+setDT(hogv)
+
+# -------- 1) Normalización de nombres + poda duplicados -----------------
+oldn <- names(hogv)
+newn <- oldn |>
+  enc2utf8() |>
+  (\(x) gsub("Ã‘","Ñ",x,fixed=TRUE))() |>
+  (\(x) gsub("Ã±","Ñ",x,fixed=TRUE))() |>
+  (\(x) chartr("ñÑ","ÑÑ",x))() |>
+  toupper()
+setnames(hogv, old = oldn, new = newn)
+
+if (any(duplicated(names(hogv)))) {
+  n_dups <- sum(duplicated(names(hogv)))
+  hogv <- hogv[, .SD, .SDcols = which(!duplicated(names(hogv)))]
+  cat(sprintf("\n[Parche] Se eliminaron %d columnas duplicadas de nombre.\n", n_dups))
+}
+
+# renombres "BASE" (si existen, solo auditoría)
+if ("CONGLOME" %in% names(hogv)) setnames(hogv, "CONGLOME", "CONGLOME_BASE")
+if ("VIVIENDA" %in% names(hogv)) setnames(hogv, "VIVIENDA", "VIVIENDA_BASE")
+if ("HOGAR"    %in% names(hogv)) setnames(hogv, "HOGAR",    "HOGAR_BASE")
+if ("NUMPANH"  %in% names(hogv)) setnames(hogv, "NUMPANH",  "NUMPANH_BASE")
+if ("P201PCOR" %in% names(hogv)) setnames(hogv, "P201PCOR", "P201PCOR_BASE")  # informativa
+
+# -------- 2) Construir long por año y apilar ----------------------------
+keys_yy <- c("CONGLOME","VIVIENDA","HOGAR","NUMPANH",
+             "P201PCOR", "FACPOB07","FACTOR07","FACPOB","FACTOR_P",
+             "NCONGLOME","SUB_CONGLOME")
+
+years  <- 20:24
+chunks <- vector("list", length(years))
+
+for (i in seq_along(years)) {
+  yy <- sprintf("%02d", years[i])
+  pattern <- paste0("_", yy, "$")
+  
+  cols_yy  <- grep(pattern, names(hogv), value = TRUE)
+  want_yy  <- paste0(keys_yy, "_", yy)
+  
+  # <-- PARCHE: incluye columnas BASE solo si existen
+  base_keep <- intersect(c("CONGLOME_BASE","VIVIENDA_BASE","HOGAR_BASE","NUMPANH_BASE","P201PCOR_BASE"),
+                         names(hogv))
+  
+  keep <- unique(c(
+    cols_yy,
+    intersect(want_yy, names(hogv)),
+    base_keep
+  ))
+  if (length(keep) == 0L) next
+  
+  dt <- hogv[, ..keep]
+  
+  # quitar sufijo _yy → nombres base
+  base_names <- sub(pattern, "", names(dt))
+  setnames(dt, names(dt), base_names)
+  
+  # a minúsculas
+  setnames(dt, names(dt), tolower(names(dt)))
+  
+  # normalizaciones de “año” (si apareciera con mojibake)
+  if ("año"  %in% names(dt)) setnames(dt, "año", "anio_cal")
+  if ("aÑo"  %in% names(dt)) setnames(dt, "aÑo", "anio_cal")
+  if ("aã‘o" %in% names(dt)) setnames(dt, "aã‘o", "anio_cal")
+  
+  # completa mínimos
+  if (!"conglome" %in% names(dt) && "nconglome" %in% names(dt)) dt[, conglome := nconglome]
+  
+  # año numérico
+  dt[, anio := as.integer(paste0("20", yy))]
+  
+  # ordenar (prolijidad)
+  first <- c("anio","conglome","vivienda","hogar","numpanh","p201pcor",
+             "conglome_base","vivienda_base","hogar_base","numpanh_base","p201pcor_base")
+  first <- intersect(first, names(dt))
+  setcolorder(dt, c(first, setdiff(names(dt), first)))
+  
+  chunks[[i]] <- dt
+  rm(dt); gc()
+}
+
+chunks <- Filter(Negate(is.null), chunks)
+if (!length(chunks)) stop("No se encontraron columnas _20.._24 en 'Hogar y Vivienda'.")
+hogv_long <- rbindlist(chunks, use.names = TRUE, fill = TRUE)
+rm(chunks); gc()
+
+# Completar informativas si solo estaban sin sufijo
+if (!("numpanh" %in% names(hogv_long)) && "numpanh_base" %in% names(hogv_long)) {
+  hogv_long[, numpanh := as.integer(numpanh_base)]
+}
+if (!("p201pcor" %in% names(hogv_long)) && "p201pcor_base" %in% names(hogv_long)) {
+  hogv_long[, p201pcor := as.character(p201pcor_base)]
+}
+if ("p201pcor" %in% names(hogv_long)) hogv_long[, p201pcor := as.character(p201pcor)]
+
+# -------- 3) Limpiezas y checks -----------------------------------------
+hogv_long <- hogv_long[rowSums(!is.na(hogv_long)) > 0]
+
+need <- c("conglome","vivienda","hogar")
+if (!all(need %in% names(hogv_long))) {
+  stop(sprintf("Faltan llaves mínimas de hogar: %s", paste(setdiff(need, names(hogv_long)), collapse = ", ")))
+}
+hogv_long <- hogv_long[!is.na(conglome) & !is.na(vivienda) & !is.na(hogar)]
+
+# Auditoría opcional contra *_BASE
+if ("conglome_base" %in% names(hogv_long)) hogv_long[, flag_conglome_base := fifelse(!is.na(conglome_base) & conglome_base != conglome, 1L, 0L)]
+if ("vivienda_base" %in% names(hogv_long)) hogv_long[, flag_vivienda_base := fifelse(!is.na(vivienda_base) & vivienda_base != vivienda, 1L, 0L)]
+if ("hogar_base"     %in% names(hogv_long)) hogv_long[,  flag_hogar_base := fifelse(!is.na(hogar_base)     & hogar_base     != hogar,     1L, 0L)]
+
+# -------- 4) Desduplicación HOGAR–AÑO -----------------------------------
+setDT(hogv_long)
+hogv_long <- unique(hogv_long)
+
+if ("numpanh" %in% names(hogv_long)) {
+  dups <- hogv_long[, .N, by = .(numpanh, anio)][N > 1, .(numpanh, anio)]
+  if (nrow(dups) > 0) {
+    no_dup  <- hogv_long[!dups, on = .(numpanh, anio)]
+    dup_blk <- hogv_long[ dups, on = .(numpanh, anio)]
+    priori  <- intersect(c("conglome","vivienda","hogar","facpob07","factor07","facpob","factor_p"), names(dup_blk))
+    if (!length(priori)) priori <- c("conglome","vivienda","hogar")
+    dup_blk[, score__ := rowSums(!is.na(.SD)), .SDcols = priori]
+    best_dup <- dup_blk[, .SD[which.max(score__)], by = .(numpanh, anio)][, score__ := NULL]
+    hogv_long <- rbindlist(list(no_dup, best_dup), use.names = TRUE)
+  }
+} else {
+  dups <- hogv_long[, .N, by = .(conglome, vivienda, hogar, anio)][N > 1,
+                                                                   .(conglome, vivienda, hogar, anio)]
+  if (nrow(dups) > 0) {
+    no_dup  <- hogv_long[!dups, on = .(conglome, vivienda, hogar, anio)]
+    dup_blk <- hogv_long[ dups, on = .(conglome, vivienda, hogar, anio)]
+    priori  <- intersect(c("facpob07","factor07","facpob","factor_p"), names(dup_blk))
+    if (!length(priori)) priori <- character(0)
+    if (length(priori)) dup_blk[, score__ := rowSums(!is.na(.SD)), .SDcols = priori] else dup_blk[, score__ := 0L]
+    best_dup <- dup_blk[, .SD[which.max(score__)], by = .(conglome, vivienda, hogar, anio)][, score__ := NULL]
+    hogv_long <- rbindlist(list(no_dup, best_dup), use.names = TRUE)
+  }
+}
+
+# -------- 5) IDs / resúmenes / asserts ---------------------------------
+if ("numpanh" %in% names(hogv_long))
+  hogv_long[, hogar_id_panel := paste(anio, conglome, vivienda, numpanh, sep = "-")]
+hogv_long[, hogar_id_oper := paste(anio, conglome, vivienda, hogar, sep = "-")]
+
+cat("Dimensiones long (hogv_long): "); print(dim(hogv_long))
+
+cat("\nNA en llaves (hogv_long):\n")
+print(
+  hogv_long[, .(
+    na_anio      = sum(is.na(anio)),
+    na_numpanh   = if ("numpanh" %in% names(hogv_long)) sum(is.na(numpanh)) else NA_integer_,
+    na_conglome  = sum(is.na(conglome)),
+    na_vivienda  = sum(is.na(vivienda)),
+    na_hogar     = sum(is.na(hogar)),
+    na_p201pcor  = if ("p201pcor" %in% names(hogv_long)) sum(is.na(p201pcor)) else NA_integer_
+  )]
+)
+
+cat("\nDuplicados hogar–año (debería estar vacío):\n")
+if ("numpanh" %in% names(hogv_long)) {
+  print(hogv_long[, .N, by = .(numpanh, anio)][N > 1][order(-N)])
+} else {
+  print(hogv_long[, .N, by = .(conglome, vivienda, hogar, anio)][N > 1][order(-N)])
+}
+
+# -------- 6) Pesos unificados (w) ---------------------------------------
+cand_w <- intersect(c("facpob07","factor07","facpob","factor_p"), names(hogv_long))
+hogv_long[, w := as.numeric(NA)]
+for (cn in cand_w) hogv_long[is.na(w) & !is.na(get(cn)), w := as.numeric(get(cn))]
+if (all(is.na(hogv_long$w))) cat("\n(Nota) No se detectaron pesos válidos (w); ret_hh_total_w saldrá NA.\n")
+
+# -------- 7) Retenciones de hogar (total / ponderada) -------------------
+ret_hh_total <- function(dt, y1, y2) {
+  if ("numpanh" %in% names(dt)) {
+    S1 <- dt[anio == y1, unique(numpanh)]
+    S2 <- dt[anio == y2, unique(numpanh)]
+  } else {
+    S1 <- dt[anio == y1, unique(paste(conglome, vivienda, hogar, sep="-"))]
+    S2 <- dt[anio == y2, unique(paste(conglome, vivienda, hogar, sep="-"))]
+  }
+  if (length(S1) == 0) return(NA_real_)
+  length(intersect(S1, S2)) / length(S1)
+}
+
+ret_hh_total_w <- function(dt, y1, y2, wvar = "w") {
+  if (!(wvar %in% names(dt))) return(NA_real_)
+  if ("numpanh" %in% names(dt)) {
+    base <- dt[anio == y1, .(id = numpanh, w = as.numeric(get(wvar)))]
+    seg  <- dt[anio == y2, .(id = numpanh)][, in_next := 1L]
+  } else {
+    base <- dt[anio == y1, .(id = paste(conglome, vivienda, hogar, sep="-"), w = as.numeric(get(wvar)))]
+    seg  <- dt[anio == y2, .(id = paste(conglome, vivienda, hogar, sep="-"))][, in_next := 1L]
+  }
+  setkey(base, id); setkey(seg, id)
+  m <- seg[base]
+  if (!nrow(m)) return(NA_real_)
+  m[is.na(in_next), in_next := 0L]
+  den <- sum(m$w, na.rm = TRUE); if (den == 0) return(NA_real_)
+  sum(m$w * m$in_next, na.rm = TRUE) / den
+}
+
+yrs <- sort(unique(hogv_long$anio))
+if (length(yrs) >= 2) {
+  pairs <- data.table(y1 = yrs[-length(yrs)], y2 = yrs[-1L])
+  ret_tab <- pairs[, .(
+    transicion     = paste0(y1, "→", y2),
+    ret_hh_total   = mapply(function(a,b) ret_hh_total(hogv_long, a, b), y1, y2),
+    ret_hh_total_w = mapply(function(a,b) ret_hh_total_w(hogv_long, a, b, "w"), y1, y2)
+  )]
+  cat("\nRetenciones de hogar (hogv_long):\n"); print(ret_tab)
+} else {
+  cat("\n(Nota) Solo hay un año en 'hogv_long'; no se calculan retenciones.\n")
+}
+
+# -------- 8) Guardar ----------------------------------------------------
+arrow::write_parquet(
+  hogv_long,
+  "C:/Users/matia/Desktop/bases de datos/hogv_long_2020_2024_FAST.parquet",
+  compression = "zstd"
+)
+fwrite(hogv_long, "C:/Users/matia/Desktop/bases de datos/hogv_long_2020_2024_FAST.csv")
+
+cat("\nListo. hogv_long hogar×año (FAST) con llaves limpias, NUMPANH si existe, pesos y retenciones. P201PCOR se conserva como informativa.\n")
